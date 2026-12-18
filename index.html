@@ -543,9 +543,17 @@ ${paperHTML()}
 }
 $('dl').onclick=async()=>{
   const s=$('status');
+  const name=('ใบเสร็จรับเงิน-'+(R.no||'ใหม่')).replace(/[^\p{L}\p{N} ._-]/gu,'')+'.html';
+  if(typeof claude==='undefined'||!claude.use){
+    /* เปิดนอก claude.ai (เช่น GitHub Pages): ดาวน์โหลดแบบเบราว์เซอร์ปกติ */
+    const url=URL.createObjectURL(new Blob([fullDoc()],{type:'text/html'}));
+    const a=document.createElement('a'); a.href=url; a.download=name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),2000);
+    s.textContent='ดาวน์โหลดไฟล์แล้ว เปิดไฟล์นั้นแล้วกด "พิมพ์ / บันทึกเป็น PDF"';
+    return;
+  }
   const dl=await claude.use('downloads').catch(()=>null);
   if(!dl){ s.textContent='สภาพแวดล้อมนี้ดาวน์โหลดไฟล์ไม่ได้ ลองเปิดหน้านี้ใน claude.ai บนเบราว์เซอร์'; return; }
-  const name=('ใบเสร็จรับเงิน-'+(R.no||'ใหม่')).replace(/[^\p{L}\p{N} ._-]/gu,'')+'.html';
   try{
     await dl.save({filename:name,data:fullDoc()});
     s.textContent='บันทึกไฟล์แล้ว เปิดไฟล์นั้นแล้วกด "พิมพ์ / บันทึกเป็น PDF"';
