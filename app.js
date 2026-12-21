@@ -125,7 +125,7 @@ function postDeposit(r) {
 const PAGES = [
   ['dash', 'ภาพรวม'], ['cust', 'ลูกค้า'], ['inv', 'ใบส่งของ / ขายเชื่อ'], ['ntc', 'ใบแจ้งหนี้'], ['tax', 'ใบกำกับภาษี'], ['bil', 'ใบวางบิล'], ['att', 'เอกสารประกอบใบวางบิล'], ['rc', 'รับชำระ / ใบเสร็จ'],
   ['-', 'รายงาน'], ['rep', 'รายงานวางบิลและเก็บเงิน'], ['aging', 'รายงานอายุลูกหนี้'],
-  ['-', 'บัญชี'], ['jr', 'สมุดรายวัน'], ['gl', 'บัญชีแยกประเภท'], ['tb', 'งบทดลอง'], ['coa', 'ผังบัญชี'],
+  ['-', 'บัญชี'], ['jr', 'สมุดรายวัน'], ['coa', 'ผังบัญชี'],
   ['-', 'เครื่องมือ'], ['calc', 'เครื่องคิดเลข'],
   ['-', 'ระบบ'], ['set', 'ตั้งค่า / สำรองข้อมูล']
 ];
@@ -765,7 +765,7 @@ function agHTML() {
   h += '<tr class="tot"><td colspan="2" class="r">รวมทั้งสิ้น</td>' + tot.map(v => '<td class="r">' + fmt(v) + '</td>').join('') + '<td class="r">' + fmt(T) + '</td></tr>' +
     '<tr><td colspan="2" class="r note">สัดส่วน %</td>' + tot.map(v => '<td class="r note">' + (T ? (v / T * 100).toFixed(1) : '0.0') + '%</td>').join('') + '<td></td></tr></table></div>';
   const gl = db.journals.filter(j => j.date <= agAsOf).reduce((s, j) => s + j.lines.filter(l => l.acc === '1131').reduce((a, l) => a + num(l.dr) - num(l.cr), 0), 0);
-  h += '<p class="note">ยอดลูกหนี้การค้าตามบัญชีแยกประเภท (1131) ณ วันที่นี้: ' + fmt(gl) + ' &nbsp;' + (Math.abs(gl - T) < 0.01 ? '✔ ตรงกับรายงานอายุลูกหนี้' : '<span class="neg">✘ ไม่ตรง ผลต่าง ' + fmt(gl - T) + ' (อาจมีรายการบัญชีที่บันทึกเอง)</span>') + '</p>';
+  h += '<p class="note">ยอดลูกหนี้การค้าในบัญชี 1131 (สมุดรายวัน) ณ วันที่นี้: ' + fmt(gl) + ' &nbsp;' + (Math.abs(gl - T) < 0.01 ? '✔ ตรงกับรายงานอายุลูกหนี้' : '<span class="neg">✘ ไม่ตรง ผลต่าง ' + fmt(gl - T) + ' (อาจมีรายการบัญชีที่บันทึกเอง)</span>') + '</p>';
   return h;
 }
 V.aging = function () {
@@ -813,27 +813,6 @@ function jrSave(e) {
 }
 function jrDel(id) { if (confirm('ลบรายการ?')) { db.journals = db.journals.filter(j => j.id !== id); save(); render(); } }
 
-let glAcc = '1131';
-V.gl = function () {
-  const a = db.accounts.find(x => x.code === glAcc) || db.accounts[0], debit = a.type === 'A' || a.type === 'E';
-  let bal = 0; const rows = [];
-  db.journals.slice().sort((x, y) => x.date.localeCompare(y.date)).forEach(j => j.lines.filter(l => l.acc === a.code).forEach(l => { bal += (debit ? 1 : -1) * (num(l.dr) - num(l.cr)); rows.push([j, l, bal]); }));
-  return '<h2>บัญชีแยกประเภท</h2><div class="bar"><select onchange="glAcc=this.value;render()">' + db.accounts.map(x => '<option value="' + x.code + '"' + (x.code === a.code ? ' selected' : '') + '>' + x.code + ' ' + esc(x.name) + '</option>').join('') + '</select></div>' +
-    '<table><tr><th>วันที่</th><th>เลขที่</th><th>คำอธิบาย</th><th>เดบิต</th><th>เครดิต</th><th>ยอดคงเหลือ</th></tr>' +
-    rows.map(r => '<tr><td class="c">' + thDate(r[0].date) + '</td><td>' + esc(r[0].ref) + '</td><td>' + esc(r[0].desc) + '</td><td class="r">' + (num(r[1].dr) ? fmt(r[1].dr) : '') + '</td><td class="r">' + (num(r[1].cr) ? fmt(r[1].cr) : '') + '</td><td class="r">' + fmt(r[2]) + '</td></tr>').join('') +
-    '<tr class="tot"><td colspan="5" class="r">ยอดคงเหลือ</td><td class="r">' + fmt(bal) + '</td></tr></table>';
-};
-function tbData() {
-  const m = {}; db.accounts.forEach(a => m[a.code] = { a, dr: 0, cr: 0 });
-  db.journals.forEach(j => j.lines.forEach(l => { if (m[l.acc]) { m[l.acc].dr += num(l.dr); m[l.acc].cr += num(l.cr); } }));
-  return Object.values(m).filter(x => x.dr || x.cr).sort((a, b) => a.a.code.localeCompare(b.a.code));
-}
-V.tb = function () {
-  let D = 0, C = 0;
-  const rows = tbData().map(x => { const n = num(x.dr - x.cr), d = n > 0 ? n : 0, c = n < 0 ? -n : 0; D += d; C += c; return '<tr><td>' + x.a.code + '</td><td>' + esc(x.a.name) + '</td><td class="r">' + fmt(x.dr) + '</td><td class="r">' + fmt(x.cr) + '</td><td class="r">' + (d ? fmt(d) : '') + '</td><td class="r">' + (c ? fmt(c) : '') + '</td></tr>'; }).join('');
-  return '<h2>งบทดลอง</h2><table><tr><th rowspan="2">รหัส</th><th rowspan="2">ชื่อบัญชี</th><th colspan="2">ยอดรวมเคลื่อนไหว</th><th colspan="2">ยอดคงเหลือ</th></tr><tr><th>เดบิต</th><th>เครดิต</th><th>เดบิต</th><th>เครดิต</th></tr>' + rows +
-    '<tr class="tot"><td colspan="4" class="r">รวม ' + (Math.abs(D - C) < 0.005 ? '✔ สมดุล' : '<span class="neg">✘ ไม่สมดุล</span>') + '</td><td class="r">' + fmt(D) + '</td><td class="r">' + fmt(C) + '</td></tr></table>';
-};
 V.coa = function () {
   return '<h2>ผังบัญชี</h2><div class="bar"><button onclick="coaForm()">+ เพิ่มบัญชี</button></div><p class="note">เพิ่มบัญชีธนาคารเป็นรหัส 1102x เพื่อให้เลือกเป็น "เข้าบัญชี" ตอนรับชำระ เช่น 1102-1 ธ.กสิกรไทย</p><table><tr><th>รหัส</th><th>ชื่อบัญชี</th><th>หมวด</th><th></th></tr>' +
     db.accounts.slice().sort((a, b) => a.code.localeCompare(b.code)).map(a => '<tr><td>' + a.code + '</td><td>' + esc(a.name) + '</td><td>' + TYPE_NAME[a.type] + '</td><td class="c">' + (ACC_DEFAULT.some(d => d[0] === a.code) ? '' : '<button class="sm red" onclick="coaDel(\'' + a.code + '\')">ลบ</button>') + '</td></tr>').join('') + '</table>';
