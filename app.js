@@ -14,7 +14,7 @@ const METHOD = { cash: 'เงินสด', transfer: 'เงินโอน', 
 function defaults() {
   return {
     company: { name: 'บริษัท ตัวอย่าง จำกัด', addr: '', tax: '', tel: '' },
-    prefix: { inv: 'IV', bil: 'BL', rc: 'RC', tax: 'TX', ntc: 'IN' }, taxes: [], notices: [],
+    prefix: { inv: 'IV', bil: 'BL', rc: 'RC', tax: 'TX', ntc: 'IN', cn: 'CN', dn: 'DN' }, taxes: [], notices: [], notes: [],
     customers: [], invoices: [], billings: [], receipts: [], journals: [],
     accounts: ACC_DEFAULT.map(a => ({ code: a[0], name: a[1], type: a[2] }))
   };
@@ -68,8 +68,8 @@ function bahtText(n) {
 
 /* เลขที่เอกสาร เช่น IV6812-0001 (ปี พ.ศ. 2 หลัก + เดือน) */
 function nextNo(kind, date) {
-  const pre = (db.prefix[kind] || (kind === 'tax' ? 'TX' : kind === 'ntc' ? 'IN' : '')) + p2((+date.slice(0, 4) + 543) % 100) + date.slice(5, 7) + '-';
-  const list = kind === 'inv' ? db.invoices : kind === 'bil' ? db.billings : kind === 'tax' ? db.taxes : kind === 'ntc' ? db.notices : db.receipts;
+  const pre = (db.prefix[kind] || ({ tax: 'TX', ntc: 'IN', cn: 'CN', dn: 'DN' }[kind] || '')) + p2((+date.slice(0, 4) + 543) % 100) + date.slice(5, 7) + '-';
+  const list = kind === 'inv' ? db.invoices : kind === 'bil' ? db.billings : kind === 'tax' ? db.taxes : kind === 'ntc' ? db.notices : kind === 'cn' || kind === 'dn' ? db.notes : db.receipts;
   let mx = 0; list.forEach(x => { if (x.no && x.no.startsWith(pre)) mx = Math.max(mx, parseInt(x.no.slice(pre.length)) || 0); });
   return pre + String(mx + 1).padStart(4, '0');
 }
@@ -80,15 +80,19 @@ function paidOf(i, asOf) {
   liveReceipts().forEach(r => { if (!asOf || r.date <= asOf) r.lines.forEach(l => { if (l.invId === i.id) s += l.amount; }); });
   return num(s);
 }
-const outOf = (i, asOf) => num(i.total - paidOf(i, asOf));
+/* ใบลดหนี้ (type cn) / ใบเพิ่มหนี้ (type dn) อ้างอิงใบส่งของ: base, vat, total เก็บเป็นบวกเสมอ */
+const notesOf = id => db.notes.filter(n => !n.void && n.invId === id);
+const sign = n => n.type === 'cn' ? -1 : 1;
+const adjOf = (i, asOf) => num(notesOf(i.id).reduce((s, n) => s + (!asOf || n.date <= asOf ? sign(n) * n.total : 0), 0));
+const outOf = (i, asOf) => num(i.total - paidOf(i, asOf) + adjOf(i, asOf));
 function billingStatus(b) {
   const o = b.invIds.reduce((s, id) => s + (inv(id) ? outOf(inv(id)) : 0), 0);
   if (b.void) return 'x'; if (o <= 0.004) return 'paid';
-  return o < b.total - 0.004 ? 'part' : 'open';
+  return b.invIds.some(id => inv(id) && paidOf(inv(id)) > 0) ? 'part' : 'open';
 }
 function invStatus(i) {
   if (i.void) return 'x'; const o = outOf(i); if (o <= 0.004) return 'paid';
-  return o < i.total - 0.004 ? 'part' : 'open';
+  return paidOf(i) > 0 ? 'part' : 'open';
 }
 const ST = { open: ['ค้างชำระ', 'o'], part: ['ชำระบางส่วน', 'o'], paid: ['ชำระครบ', 'g'], x: ['ยกเลิก', 'x'] };
 const tag = s => '<span class="tag ' + ST[s][1] + '">' + ST[s][0] + '</span>';
@@ -107,6 +111,12 @@ function postInvoice(i) {
   if (i.vat) L.push(neg ? { acc: '2135', dr: A(i.vat), cr: 0 } : { acc: '2135', dr: 0, cr: i.vat });
   post('inv', i.id, i.date, i.no, 'ขายเชื่อ ' + c.name + (i.desc ? ' - ' + i.desc : ''), L);
 }
+function postNote(n) {
+  unpost('cdn', n.id); if (n.void) return;
+  const i = inv(n.invId), cn = n.type === 'cn', side = (acc, amt, debit) => ({ acc, dr: debit ? amt : 0, cr: debit ? 0 : amt });
+  post('cdn', n.id, n.date, n.no, (cn ? 'ลดหนี้ ' : 'เพิ่มหนี้ ') + cust(n.custId).name + ' อ้างอิง ' + i.no + ' - ' + n.reason,
+    [side('1131', n.total, !cn), side(i.revAcc, n.base, cn), side('2135', n.vat, cn)]);
+}
 function postReceipt(r) {
   unpost('rc', r.id); if (r.void) return;
   const c = cust(r.custId), gross = num(r.lines.reduce((s, l) => s + l.amount, 0));
@@ -123,7 +133,7 @@ function postDeposit(r) {
 
 /* ---------- UI พื้นฐาน ---------- */
 const PAGES = [
-  ['dash', 'ภาพรวม'], ['cust', 'ลูกค้า'], ['inv', 'ใบส่งของ / ขายเชื่อ'], ['ntc', 'ใบแจ้งหนี้'], ['tax', 'ใบกำกับภาษี'], ['bil', 'ใบวางบิล'], ['att', 'เอกสารประกอบใบวางบิล'], ['rc', 'รับชำระ / ใบเสร็จ'],
+  ['dash', 'ภาพรวม'], ['cust', 'ลูกค้า'], ['inv', 'ใบส่งของ / ขายเชื่อ'], ['ntc', 'ใบแจ้งหนี้'], ['tax', 'ใบกำกับภาษี'], ['cdn', 'ใบลดหนี้ / เพิ่มหนี้'], ['bil', 'ใบวางบิล'], ['att', 'เอกสารประกอบใบวางบิล'], ['rc', 'รับชำระ / ใบเสร็จ'],
   ['-', 'รายงาน'], ['rep', 'รายงานวางบิลและเก็บเงิน'], ['aging', 'รายงานอายุลูกหนี้'],
   ['-', 'บัญชี'], ['jr', 'สมุดรายวัน'], ['coa', 'ผังบัญชี'],
   ['-', 'เครื่องมือ'], ['calc', 'เครื่องคิดเลข'],
@@ -331,6 +341,7 @@ function ntcPrint(id) {
 function invForm(id) {
   if (!db.customers.length) { alert('กรุณาเพิ่มลูกค้าก่อน'); return; }
   const o = inv(id);
+  if (o && notesOf(o.id).length) { alert('ใบส่งของนี้มีใบลดหนี้/เพิ่มหนี้อ้างอิงอยู่ แก้ไขไม่ได้ (ยกเลิกใบลดหนี้/เพิ่มหนี้ก่อน)'); return; }
   if (o && (o.billingId || o.taxId || paidOf(o) > 0)) { alert('ใบส่งของนี้ถูกออกใบกำกับภาษี วางบิล หรือรับชำระแล้ว แก้ไขไม่ได้ (ยกเลิกใบกำกับภาษี/ใบวางบิล/ใบเสร็จก่อน)'); return; }
   const i = o || { no: nextNo('inv', today()), date: today(), custId: db.customers[0].id, desc: '', base: '', vatRate: vatReg() ? 7 : 0, revAcc: '4101', creditDays: db.customers[0].credit };
   modal('<h2>' + (id ? 'แก้ไข' : 'บันทึก') + 'ใบส่งของ (ขายเชื่อ)</h2><form id="f" onsubmit="return invSave(event,\'' + (id || '') + '\')"><div class="frm">' +
@@ -357,8 +368,61 @@ function invSave(e, id) {
 }
 function invVoid(id) {
   const i = inv(id);
+  if (notesOf(id).length) { alert('ใบส่งของนี้มีใบลดหนี้/เพิ่มหนี้อ้างอิงอยู่ กรุณายกเลิกใบลดหนี้/เพิ่มหนี้ก่อน'); return; }
   if (i.billingId || i.taxId || paidOf(i) > 0) { alert('ใบส่งของนี้ถูกออกใบกำกับภาษี วางบิล หรือรับชำระแล้ว กรุณายกเลิกใบกำกับภาษี/ใบวางบิล/ใบเสร็จก่อน'); return; }
   if (confirm('ยกเลิกใบส่งของ ' + i.no + ' ?  (รายการบัญชีจะถูกลบ)')) { i.void = true; postInvoice(i); save(); render(); }
+}
+
+/* ใบลดหนี้ / ใบเพิ่มหนี้ */
+const NOTE_NAME = { cn: 'ใบลดหนี้', dn: 'ใบเพิ่มหนี้' };
+V.cdn = function () {
+  return '<h2>ใบลดหนี้ / ใบเพิ่มหนี้</h2><div class="bar"><button onclick="noteForm(\'cn\')">+ ออกใบลดหนี้</button><button class="sec" onclick="noteForm(\'dn\')">+ ออกใบเพิ่มหนี้</button></div><table><tr><th>เลขที่</th><th>ประเภท</th><th>วันที่</th><th>ลูกค้า</th><th>อ้างอิง</th><th>เหตุผล</th><th>มูลค่า</th><th>VAT</th><th>รวม</th><th>สถานะ</th><th></th></tr>' +
+    (db.notes.slice().sort((a, b) => b.date.localeCompare(a.date) || b.no.localeCompare(a.no)).map(n => '<tr' + (n.void ? ' style="color:#999;text-decoration:line-through"' : '') + '><td>' + esc(n.no) + '</td><td>' + NOTE_NAME[n.type] + '</td><td class="c">' + thDate(n.date) + '</td><td>' + esc(cust(n.custId).name) + '</td><td>' + esc(noteRef(n)) + '</td><td>' + esc(n.reason) + '</td><td class="r">' + fmt(n.base) + '</td><td class="r">' + fmt(n.vat) + '</td><td class="r">' + fmt(n.total) +
+      '</td><td class="c">' + (n.void ? '<span class="tag x">ยกเลิก</span>' : '<span class="tag g">ออกแล้ว</span>') + '</td><td class="c"><button class="sm" onclick="notePrint(\'' + n.id + '\')">พิมพ์</button>' + (n.void ? '' : ' <button class="sm red" onclick="noteVoid(\'' + n.id + '\')">ยกเลิก</button>') + '</td></tr>').join('') || '<tr><td colspan="11" class="c note">ไม่มีรายการ</td></tr>') + '</table>';
+};
+function noteRef(n) { const i = inv(n.invId); return (i.taxId ? taxNo(i.taxId) + ' / ' : '') + i.no; }
+const noteInvoices = (type, custId) => db.invoices.filter(i => i.custId === custId && !i.void && i.total > 0 && (type === 'dn' || outOf(i) > 0.004)).sort((a, b) => a.date.localeCompare(b.date));
+function noteForm(type, custId, invId) {
+  if (!db.customers.length) { alert('กรุณาเพิ่มลูกค้าก่อน'); return; }
+  custId = custId || (db.customers.find(c => noteInvoices(type, c.id).length) || db.customers[0]).id;
+  const list = noteInvoices(type, custId), ref = list.find(i => i.id === invId) || list[0], d = today();
+  modal('<h2>ออก' + NOTE_NAME[type] + '</h2><form id="f" onsubmit="return noteSave(event,\'' + type + '\')"><div class="frm">' +
+    '<label class="full">ลูกค้า<select name="custId" onchange="noteForm(\'' + type + '\',this.value)">' + custOpts(custId) + '</select></label>' +
+    (ref ? '<label class="full">อ้างอิงใบส่งของ / ใบกำกับภาษี<select name="invId" onchange="noteForm(\'' + type + '\',\'' + custId + '\',this.value)">' + list.map(i => '<option value="' + i.id + '"' + (i.id === ref.id ? ' selected' : '') + '>' + esc(i.no + (i.taxId ? ' (' + taxNo(i.taxId) + ')' : '') + ' · ' + thDate(i.date) + ' · ยอด ' + fmt(i.total) + ' · ค้าง ' + fmt(outOf(i))) + '</option>').join('') + '</select></label>' +
+      '<label>เลขที่<input name="no" required value="' + nextNo(type, d) + '"></label><label>วันที่<input type="text" data-dt="1" inputmode="numeric" maxlength="10" placeholder="วว/ดด/ปปปป" name="date" required value="' + d + '"></label>' +
+      '<label>' + (type === 'cn' ? 'มูลค่าที่ลด' : 'มูลค่าที่เพิ่ม') + ' (ก่อน VAT)<input type="number" step="0.01" min="0.01" name="base" required oninput="noteCalc()"></label><label>VAT ' + (ref.vat ? '7%' : '(ใบอ้างอิงไม่มี VAT)') + '<input id="ntVat" readonly></label>' +
+      '<label>รวมทั้งสิ้น<input id="ntTot" readonly style="font-weight:700"></label><label class="full">เหตุผล<input name="reason" required placeholder="' + (type === 'cn' ? 'เช่น คืนสินค้า สินค้าชำรุด คำนวณราคาสูงไป' : 'เช่น คำนวณราคาต่ำไป ส่งของเกินจำนวน') + '"></label></div>'
+      : '</div><p class="note">ลูกค้ารายนี้ไม่มีใบส่งของที่' + (type === 'cn' ? 'ยังมียอดค้างให้ลดหนี้' : 'ใช้อ้างอิงได้') + '</p>') +
+    '<div class="bar" style="margin-top:14px">' + (ref ? '<button>บันทึกและพิมพ์</button>' : '') + '<button type="button" class="sec" onclick="closeModal()">ยกเลิก</button></div></form>', true);
+}
+function noteAmounts(f) { const ref = inv(f.invId), base = num(f.base), vat = ref.vat ? num(base * 0.07) : 0; return { ref, base, vat, total: num(base + vat) }; }
+function noteCalc() { const a = noteAmounts(formData('f')); $('#ntVat').value = fmt(a.vat); $('#ntTot').value = fmt(a.total); }
+function noteSave(e, type) {
+  e.preventDefault(); const f = formData('f'), a = noteAmounts(f), reason = (f.reason || '').trim();
+  if (a.base <= 0) { alert('มูลค่าต้องมากกว่า 0'); return false; }
+  if (!reason) { alert('กรุณาระบุเหตุผล'); return false; }
+  if (!f.date || f.date < a.ref.date) { alert('วันที่ต้องไม่ก่อนวันที่ใบส่งของที่อ้างอิง'); return false; }
+  if (type === 'cn' && a.total > outOf(a.ref) + 0.004) { alert('ยอดลดหนี้เกินยอดค้างชำระ ' + fmt(outOf(a.ref)) + ' (กรณีต้องคืนเงินยังไม่รองรับ)'); return false; }
+  if (db.notes.some(n => n.no === f.no)) { alert('เลขที่ซ้ำ'); return false; }
+  const n = { id: uid(), type, no: f.no, date: f.date, custId: f.custId, invId: a.ref.id, base: a.base, vat: a.vat, total: a.total, reason, void: false };
+  db.notes.push(n); postNote(n); save(); closeModal(); render(); notePrint(n.id); return false;
+}
+function noteVoid(id) {
+  const n = db.notes.find(x => x.id === id);
+  if (n.type === 'dn' && outOf(inv(n.invId)) - n.total < -0.004) { alert('รับชำระยอดที่เพิ่มหนี้ไปแล้ว กรุณายกเลิกใบเสร็จก่อน'); return; }
+  if (confirm('ยกเลิก' + NOTE_NAME[n.type] + ' ' + n.no + ' ? (รายการบัญชีจะถูกลบ)')) { n.void = true; postNote(n); save(); render(); }
+}
+function notePrint(id) {
+  const n = db.notes.find(x => x.id === id), c = cust(n.custId), i = inv(n.invId), t = db.taxes.find(x => x.id === i.taxId);
+  /* มูลค่าเดิม = ใบส่งของ + ใบลดหนี้/เพิ่มหนี้ที่ออกก่อนใบนี้ */
+  const before = num(i.base + db.notes.slice(0, db.notes.indexOf(n)).filter(x => !x.void && x.invId === i.id).reduce((s, x) => s + sign(x) * x.base, 0));
+  const title = NOTE_NAME[n.type] + (n.vat ? ' / ใบกำกับภาษี' : ''), R = (l, v, tot) => '<tr' + (tot ? ' class="tot"' : '') + '><td class="r">' + l + '</td><td class="r" style="width:180px">' + fmt(v) + '</td></tr>';
+  const page = copy => docHead(title, true) + '<div style="text-align:center;margin-top:-4px">' + copy + '</div>' + (n.void ? '<h1 style="color:red">** ยกเลิก **</h1>' : '') +
+    '<div class="hd" style="margin-top:8px"><div><b>ลูกค้า:</b> ' + esc(c.name) + '<br>' + esc(c.addr) + '<br>' + (c.tax ? 'เลขประจำตัวผู้เสียภาษี ' + esc(c.tax) + ' ' : '') + '(' + esc(c.branch || 'สำนักงานใหญ่') + ')</div><div style="text-align:right;white-space:nowrap"><b>เลขที่</b> ' + esc(n.no) + '<br><b>วันที่</b> ' + thDate(n.date) + '</div></div>' +
+    '<p><b>อ้างอิง</b> ' + (t ? 'ใบกำกับภาษีเลขที่ ' + esc(t.no) + ' วันที่ ' + thDate(t.date) + ' · ' : '') + 'ใบส่งของเลขที่ ' + esc(i.no) + ' วันที่ ' + thDate(i.date) + '<br><b>เหตุผลในการ' + (n.type === 'cn' ? 'ลดหนี้' : 'เพิ่มหนี้') + ':</b> ' + esc(n.reason) + '</p>' +
+    '<table>' + R('มูลค่าสินค้า/บริการตามเอกสารเดิม', before) + R('มูลค่าที่ถูกต้อง', num(before + sign(n) * n.base)) + R('ผลต่าง', n.base) + R('ภาษีมูลค่าเพิ่ม ' + (n.vat ? '7%' : '0%') + ' ของผลต่าง', n.vat) + R('รวมทั้งสิ้น', n.total, 1) + '</table>' +
+    '<p>(' + bahtText(n.total) + ')</p><div class="sign"><div>ผู้รับเอกสาร / วันที่</div><div>ผู้มีอำนาจลงนาม</div></div>';
+  printHTML(page('ต้นฉบับ') + '<div style="page-break-after:always"></div>' + page('สำเนา'));
 }
 
 /* ใบวางบิล */
@@ -392,12 +456,13 @@ function bilSave(e) {
   e.preventDefault(); const f = formData('f'), ids = [...document.querySelectorAll('[name=iv]:checked')].map(c => c.value);
   if (!ids.length) { alert('กรุณาเลือกใบส่งของอย่างน้อย 1 ใบ'); return false; }
   if (db.billings.some(b => b.no === f.no)) { alert('เลขที่ซ้ำ'); return false; }
-  const b = { id: uid(), no: f.no, date: f.date, custId: f.custId, dueDate: f.dueDate, note: f.note, invIds: ids, total: num(ids.reduce((s, id) => s + outOf(inv(id)), 0)), void: false };
+  const b = { id: uid(), no: f.no, date: f.date, custId: f.custId, dueDate: f.dueDate, note: f.note, invIds: ids, noteIds: ids.flatMap(id => notesOf(id).map(n => n.id)), total: num(ids.reduce((s, id) => s + outOf(inv(id)), 0)), void: false };
   db.billings.push(b); ids.forEach(id => inv(id).billingId = b.id); save(); closeModal(); render(); bilDetail(b.id); return false;
 }
 function bilVoid(id) {
   const b = db.billings.find(x => x.id === id);
   if (liveReceipts().some(r => r.billingId === id)) { alert('มีการรับชำระอ้างอิงใบวางบิลนี้แล้ว กรุณายกเลิกใบเสร็จก่อน'); return; }
+  if ((b.vatAdj || []).length && b.invIds.some(i => notesOf(i).length)) { alert('ใบส่งของในใบวางบิลนี้มีใบลดหนี้/เพิ่มหนี้อ้างอิงอยู่ กรุณายกเลิกใบลดหนี้/เพิ่มหนี้ก่อน'); return; }
   if (confirm('ยกเลิกใบวางบิล ' + b.no + ' ? (ใบส่งของจะกลับไปเป็นสถานะยังไม่วางบิล)')) {
     revertBillVat(b); b.void = true; b.invIds.forEach(i => { if (inv(i) && inv(i).billingId === id) inv(i).billingId = null; }); save(); render();
   }
@@ -405,6 +470,10 @@ function bilVoid(id) {
 /* พิมพ์ใบวางบิล + เอกสารประกอบใบวางบิล (คำนวณตามเงื่อนไขลูกค้า) */
 function bilSums(b) {
   const L = b.invIds.map(inv).filter(Boolean);
+  (b.noteIds || []).map(id => db.notes.find(n => n.id === id)).filter(n => n && !n.void).forEach(n => {
+    const k = sign(n), ref = inv(n.invId);
+    L.push({ no: n.no, date: n.date, base: k * n.base, vat: k * n.vat, total: k * n.total, taxId: ref.taxId, desc: (n.type === 'cn' ? 'ใบลดหนี้' : 'ใบเพิ่มหนี้') + ' อ้างอิง ' + ref.no });
+  });
   return { L, base: num(L.reduce((s, i) => s + i.base, 0)), vat: num(L.reduce((s, i) => s + i.vat, 0)), total: num(L.reduce((s, i) => s + i.total, 0)), vatBase: num(L.filter(i => i.vat > 0).reduce((s, i) => s + i.base, 0)) };
 }
 const ATT_DEF = { form: true, att: true, promos: [], other1: [], other2: [], deducts: [], vatReq: 0, prevO: null, tdO: null, cdO: null, vatO: null, whtO: null, bank: '', note: '', maker: '' };
@@ -494,6 +563,7 @@ function revertBillVat(b) {
 function applyBillVat(b, a) {
   const L = b.invIds.map(inv).filter(Boolean);
   if (L.some(i => paidOf(i) !== 0)) return 'มีการรับชำระใบส่งของในใบวางบิลนี้แล้ว จึงไม่ปรับ VAT เข้าบัญชีอัตโนมัติ';
+  if (L.some(i => notesOf(i.id).length)) return 'ใบส่งของในใบวางบิลนี้มีใบลดหนี้/เพิ่มหนี้อ้างอิงอยู่ จึงไม่ปรับ VAT เข้าบัญชีอัตโนมัติ';
   revertBillVat(b);
   const m = calcBill(b, a), extra = m.vf || m.fixed || !vatReg() ? 0 : num(m.vat - m.S.vat), base = m.S.base; let left = extra;
   if (!extra || !base) return '';
@@ -548,7 +618,7 @@ function taxForm(custId) {
   if (!vatReg()) { alert('บริษัทยังไม่เข้าระบบภาษีมูลค่าเพิ่ม ออกใบกำกับภาษีไม่ได้ (เปลี่ยนที่เมนู ตั้งค่า → จดภาษีมูลค่าเพิ่ม)'); return; }
   if (!db.customers.length) { alert('กรุณาเพิ่มลูกค้าก่อน'); return; }
   custId = custId || db.customers[0].id; const c = cx(cust(custId)), d = today();
-  const list = db.invoices.filter(i => i.custId === custId && !i.void && !i.taxId && !i.billingId && paidOf(i) === 0).sort((a, b) => a.date.localeCompare(b.date));
+  const list = db.invoices.filter(i => i.custId === custId && !i.void && !i.taxId && !i.billingId && paidOf(i) === 0 && !notesOf(i.id).length).sort((a, b) => a.date.localeCompare(b.date));
   modal('<h2>ออกใบกำกับภาษี</h2><form id="f" onsubmit="return taxSave(event)"><div class="frm">' +
     '<label class="full">ลูกค้า<select name="custId" onchange="taxForm(this.value)">' + custOpts(custId) + '</select></label>' +
     '<label>เลขที่ใบกำกับภาษี<input name="no" required value="' + nextNo('tax', d) + '"></label><label>วันที่<input type="text" data-dt="1" inputmode="numeric" maxlength="10" placeholder="วว/ดด/ปปปป" name="date" value="' + d + '"></label>' +
@@ -580,6 +650,7 @@ function taxSave(e) {
 }
 function taxVoid(id) {
   const t = db.taxes.find(x => x.id === id), L = t.invIds.map(inv).filter(Boolean);
+  if (L.some(i => notesOf(i.id).length)) { alert('ใบส่งของในใบกำกับภาษีนี้มีใบลดหนี้/เพิ่มหนี้อ้างอิงอยู่ กรุณายกเลิกใบลดหนี้/เพิ่มหนี้ก่อน'); return; }
   if (L.some(i => i.billingId || paidOf(i) > 0)) { alert('ใบส่งของในใบกำกับภาษีนี้ถูกวางบิลหรือรับชำระแล้ว กรุณายกเลิกใบวางบิล/ใบเสร็จก่อน'); return; }
   if (!confirm('ยกเลิกใบกำกับภาษี ' + t.no + ' ? (VAT ที่เพิ่มจะถูกถอนคืน และรายการบัญชีปรับกลับ)')) return;
   t.adj.forEach(x => { const i = inv(x.id); if (i) { i.vat = num(i.vat - x.v); i.total = num(i.total - x.v); i.vatRate = i.vat ? 7 : 0; } });
@@ -784,7 +855,7 @@ function agCsv() {
 let jrMonth = '';
 V.jr = function () {
   const list = db.journals.filter(j => !jrMonth || j.date.startsWith(jrMonth)).sort((a, b) => a.date.localeCompare(b.date) || a.ref.localeCompare(b.ref));
-  const SRC = { inv: 'ขายเชื่อ', rc: 'รับชำระ', dep: 'นำฝากเช็ค', man: 'ปรับปรุง' };
+  const SRC = { cdn: 'ลด/เพิ่มหนี้', inv: 'ขายเชื่อ', rc: 'รับชำระ', dep: 'นำฝากเช็ค', man: 'ปรับปรุง' };
   let dr = 0, cr = 0;
   return '<h2>สมุดรายวัน</h2><div class="bar"><label>เดือน <input type="month" value="' + jrMonth + '" onchange="jrMonth=this.value;render()"></label><button onclick="jrForm()">+ บันทึกรายการปรับปรุง</button><button class="sec" onclick="jrCsv()">ส่งออก CSV</button></div>' +
     '<table><tr><th>วันที่</th><th>เลขที่อ้างอิง</th><th>ประเภท</th><th>บัญชี</th><th>เดบิต</th><th>เครดิต</th><th></th></tr>' +
